@@ -37,13 +37,13 @@ function crc32(buf) {
  */
 function initKiroState(modelId) {
   return {
-    modelId: modelId || null,       // Model name from first chunk
-    toolCallInit: {},               // { [index]: { id, name } } — tracks seen tools
-    hasToolCalls: false,           // Whether this response uses tool calls
-    finishSent: false,             // Whether termination has been emitted
-    usage: null,                   // Accumulated usage from usage-only chunks
-    inThink: false,                // Whether inside a <thinking> block
-    thinkBuf: ""                   // Buffer for partial thinking content
+    modelId: modelId || null,
+    toolCallInit: {},
+    hasToolCalls: false,
+    finishSent: false,
+    usage: null,
+    inThink: false,
+    thinkBuf: ""
   };
 }
 
@@ -57,14 +57,12 @@ function extractThinking(text, state) {
 
   let working = text;
 
-  // Prepend buffered partial thinking from previous chunk
   if (state.inThink && state.thinkBuf) {
     working = state.thinkBuf + working;
     state.thinkBuf = "";
     state.inThink = false;
   }
 
-  // Match <thinking> or <think> opening tags
   const startRe = /<thinking>|<think>/i;
   const startMatch = working.match(startRe);
 
@@ -78,20 +76,17 @@ function extractThinking(text, state) {
   const endIdx = working.indexOf(closeTag, startIdx + tag.length);
 
   if (endIdx === -1) {
-    // Opening tag without closing — buffer for next chunk
     state.inThink = true;
     state.thinkBuf = working.slice(startIdx);
     const before = working.slice(0, startIdx).trim();
     return { thinking: null, text: before || null };
   }
 
-  // Complete block found
   const thinking = working.slice(startIdx + tag.length, endIdx);
   const before = working.slice(0, startIdx).trim();
   const after = working.slice(endIdx + closeTag.length).trim();
   const rest = [before, after].filter(Boolean).join("");
 
-  // Recursively process for more blocks
   const recurse = rest
     ? extractThinking(rest, { inThink: false, thinkBuf: "" })
     : { thinking: null, text: null };
@@ -103,10 +98,6 @@ function extractThinking(text, state) {
 }
 
 // ─── AWS EventStream frame builder ────────────────────────────────────────────
-/**
- * Encode a single string header into the AWS EventStream binary format.
- * Header wire format: [nameLen 1B][name][type=7 1B][valueLen 2B][value]
- */
 function encodeHeader(name, value) {
   const nameBuf = Buffer.from(name, "utf8");
   const valueBuf = Buffer.from(value, "utf8");
@@ -114,31 +105,18 @@ function encodeHeader(name, value) {
   let o = 0;
   buf[o++] = nameBuf.length;
   nameBuf.copy(buf, o); o += nameBuf.length;
-  buf[o++] = 7; // string type
+  buf[o++] = 7;
   buf.writeUInt16BE(valueBuf.length, o); o += 2;
   valueBuf.copy(buf, o);
   return buf;
 }
 
-/**
- * Build a single AWS EventStream binary frame with all Smithy-required headers.
- *
- * Frame layout (big-endian):
- *   [totalLen 4B][headersLen 4B][preludeCRC 4B]
- *   [headers ...][payload JSON ...][messageCRC 4B]
- *
- * The SmithyMessageDecoderStream layer requires three system headers on every frame:
- *   :message-type  = "event"             (or "exception" / "error")
- *   :event-type    = e.g. "assistantResponseEvent"
- *   :content-type  = "application/json"
- */
 function buildEventStreamFrame(eventType, payload) {
   const payloadBuf = Buffer.from(
     typeof payload === "string" ? payload : JSON.stringify(payload),
     "utf8"
   );
 
-  // All three Smithy system headers are required
   const headersBuf = Buffer.concat([
     encodeHeader(":message-type", "event"),
     encodeHeader(":event-type", eventType),
@@ -151,22 +129,16 @@ function buildEventStreamFrame(eventType, payload) {
 
   frame.writeUInt32BE(totalLen, 0);
   frame.writeUInt32BE(headersLen, 4);
-  frame.writeUInt32BE(crc32(frame.slice(0, 8)), 8); // prelude CRC
+  frame.writeUInt32BE(crc32(frame.slice(0, 8)), 8);
   headersBuf.copy(frame, 12);
   payloadBuf.copy(frame, 12 + headersLen);
-  frame.writeUInt32BE(crc32(frame.slice(0, totalLen - 4)), totalLen - 4); // message CRC
+  frame.writeUInt32BE(crc32(frame.slice(0, totalLen - 4)), totalLen - 4);
 
   return frame;
 }
 
 // ─── CodeWhisperer → OpenAI conversion ───────────────────────────────────────
 
-/**
- * Safely stringify a tool-call input value.
- * OpenAI expects `function.arguments` to be a JSON string, never an object.
- * If 9router's Anthropic→OpenAI conversion passes the input as a pre-parsed object,
- * this prevents the "" + object → "[object Object]" corruption.
- */
 function safeArgsString(value) {
   if (typeof value === "string") return value;
   if (value == null) return "{}";
@@ -174,16 +146,73 @@ function safeArgsString(value) {
 }
 
 /**
+ * Convert a CodeWhisperer image entry to an OpenAI image_url content block.
+ *
+ * CodeWhisperer image shape (placed directly on userInputMessage.images):
+ *   { format: "jpeg" | "png" | "gif" | "webp",
+ *     source: { bytes: "<base64 data, may include data: URL prefix>" } }
+ *
+ * OpenAI image_url shape (used inside message content[]):
+ *   { type: "image_url",
+ *     image_url: { url: "data:image/<fmt>;base64,<data>" } }
+ *
+ * Handles both raw base64 and full data URLs, and resolves the media type
+ * from `format`, the data URL prefix, or falls back to "jpeg".
+ */
+function convertKiroImageToOpenAI(img) {
+  if (!img || typeof img !== "object") return null;
+  const source = img.source || {};
+
+  // `bytes` may be raw base64 or a "data:image/...;base64,..." URL
+  let rawBytes = source.bytes || source.data || img.bytes || img.data || "";
+  if (typeof rawBytes !== "string" || !rawBytes) return null;
+
+  // Strip optional data URL prefix
+  let mediaType = "";
+  if (rawBytes.startsWith("data:")) {
+    const commaIdx = rawBytes.indexOf(",");
+    if (commaIdx !== -1) {
+      const header = rawBytes.slice(5, commaIdx); // "image/jpeg;base64"
+      const semiIdx = header.indexOf(";");
+      mediaType = semiIdx !== -1 ? header.slice(0, semiIdx) : header;
+      rawBytes = rawBytes.slice(commaIdx + 1);
+    }
+  }
+
+  // Resolve format: prefer explicit `format`, else infer from data URL, else default
+  let format = (img.format || "").toString().toLowerCase();
+  if (!format && mediaType && mediaType.startsWith("image/")) {
+    format = mediaType.slice("image/".length);
+  }
+  if (!format) format = "jpeg";
+  if (format === "jpg") format = "jpeg";
+
+  return {
+    type: "image_url",
+    image_url: {
+      url: `data:image/${format};base64,${rawBytes}`,
+    },
+  };
+}
+
+/**
  * Convert a CodeWhisperer userInputMessage to one or more OpenAI messages.
  *
  * A user turn can contain:
- *   - plain text content  → { role:"user", content }
- *   - toolResults only    → one { role:"tool", tool_call_id, content } per result
- *   - both                → tool messages first, then the user text message
+ *   - plain text content           → { role:"user", content }
+ *   - images (multimodal)          → text + image_url blocks inside content[]
+ *   - toolResults only             → one { role:"tool", tool_call_id, content } per result
+ *   - text + images                → one user message with mixed content[]
+ *   - text + toolResults + images  → tool messages first, then a user message
+ *                                    with text + image_url blocks
+ *
+ * Note: CodeWhisperer puts `images` directly on userInputMessage (NOT inside
+ * userInputMessageContext), matching the native Kiro IDE format.
  */
 function convertUserInputMessage(uim) {
   const out = [];
   const toolResults = uim.userInputMessageContext?.toolResults || [];
+  const images = Array.isArray(uim.images) ? uim.images : [];
 
   // Emit one "tool" message per tool result (OpenAI multi-tool format)
   for (const tr of toolResults) {
@@ -195,9 +224,21 @@ function convertUserInputMessage(uim) {
     });
   }
 
-  // Emit user text only if it exists alongside OR when there are no tool results
+  // Build the user message. If images are present we MUST switch to the
+  // content[] array form so multimodal BYOK models (Claude, GPT-4o, ...) can
+  // see the images.
   const text = (uim.content || "").trim();
-  if (text || toolResults.length === 0) {
+  const imageBlocks = images
+    .map(convertKiroImageToOpenAI)
+    .filter(Boolean);
+
+  if (imageBlocks.length > 0) {
+    const content = [];
+    if (text) content.push({ type: "text", text });
+    content.push(...imageBlocks);
+    // Always emit a user message when images exist, even if text is empty.
+    out.push({ role: "user", content });
+  } else if (text || toolResults.length === 0) {
     out.push({ role: "user", content: text });
   }
 
@@ -206,10 +247,6 @@ function convertUserInputMessage(uim) {
 
 /**
  * Convert a CodeWhisperer assistantResponseMessage to an OpenAI assistant message.
- *
- * The assistant turn can contain:
- *   - plain text content
- *   - toolUses (tool calls)  → tool_calls[] on the assistant message
  */
 function convertAssistantResponseMessage(arm) {
   const toolUses = arm.toolUses || [];
@@ -234,14 +271,6 @@ function convertAssistantResponseMessage(arm) {
 
 /**
  * Convert AWS CodeWhisperer conversationState to an OpenAI messages array.
- *
- * Full multi-turn shape:
- *   history: [
- *     { userInputMessage: { content, userInputMessageContext?: { toolResults?, tools? } } },
- *     { assistantResponseMessage: { content, toolUses?: [...] } },
- *     ...
- *   ]
- *   currentMessage: { userInputMessage: { content, userInputMessageContext?: { toolResults? } } }
  */
 function codeWhispererToMessages(body) {
   const cs = body.conversationState || {};
@@ -257,7 +286,6 @@ function codeWhispererToMessages(body) {
     }
   }
 
-  // Append the current (latest) turn
   if (currentMsg?.userInputMessage) {
     messages.push(...convertUserInputMessage(currentMsg.userInputMessage));
   }
@@ -267,21 +295,9 @@ function codeWhispererToMessages(body) {
 
 /**
  * Extract tool definitions from a CodeWhisperer request and convert to OpenAI format.
- *
- * CodeWhisperer tools live in:
- *   conversationState.currentMessage.userInputMessage.userInputMessageContext.tools
- * OR (in multi-turn) the first history item's userInputMessageContext.tools
- *
- * CodeWhisperer tool shape:
- *   { toolSpecification: { name, description, inputSchema: { json: <schema> } } }
- *
- * OpenAI tool shape:
- *   { type: "function", function: { name, description, parameters: <schema> } }
  */
 function extractTools(body) {
   const cs = body.conversationState || {};
-
-  // Tools are typically on the currentMessage; may also appear on the first history item
   const fromCurrent = cs.currentMessage?.userInputMessage?.userInputMessageContext?.tools || [];
   const fromHistory = cs.history?.find(h => h.userInputMessage?.userInputMessageContext?.tools)
     ?.userInputMessage?.userInputMessageContext?.tools || [];
@@ -304,19 +320,9 @@ function extractTools(body) {
 
 // ─── OpenAI SSE → EventStream binary conversion ───────────────────────────────
 
-/**
- * Convert an OpenAI SSE chunk to AWS EventStream binary frame(s)
- * This replaces pipeOpenAIasEventStream and works with pipeTransformedEventStream
- *
- * @param {object|null} chunk - Parsed OpenAI chat.completion.chunk, or null for flush
- * @param {object} state - Mutable state object
- * @returns {Uint8Array|Uint8Array[]|null} Binary EventStream frame(s) or null to skip
- */
 function convertOpenAIToKiro(chunk, state) {
-  // Flush: ensure clean stream termination
   if (!chunk) {
     if (state.finishSent) return null;
-    // Flush any remaining buffered thinking
     if (state.inThink && state.thinkBuf) {
       state.inThink = false;
       const thinking = state.thinkBuf;
@@ -333,25 +339,21 @@ function convertOpenAIToKiro(chunk, state) {
   const choice = chunk.choices?.[0];
   const delta = choice?.delta || {};
 
-  // Capture modelId from first chunk (real API includes it in every content frame)
   if (!state.modelId && chunk.model) {
     state.modelId = chunk.model;
   }
   const modelId = state.modelId || "unknown";
 
-  // Handle usage (may arrive standalone or with other chunks)
   if (chunk.usage) {
     state.usage = chunk.usage;
   }
 
-  // Handle tool calls — stream incrementally, matching real API format
   if (delta.tool_calls) {
     state.hasToolCalls = true;
     for (const tc of delta.tool_calls) {
       const idx = tc.index ?? 0;
 
       if (tc.id && tc.function?.name && !state.toolCallInit[idx]) {
-        // First appearance: emit frame with name + id, no input
         state.toolCallInit[idx] = { id: tc.id, name: tc.function.name };
         dbg(`toolUseEvent init: ${tc.function.name} (${tc.id})`);
         frames.push(buildEventStreamFrame("toolUseEvent", {
@@ -360,7 +362,6 @@ function convertOpenAIToKiro(chunk, state) {
         }));
       }
 
-      // Emit incremental input fragment
       if (tc.function?.arguments) {
         const init = state.toolCallInit[idx];
         dbg(`toolUseEvent fragment: ${tc.function.arguments.slice(0, 100)}`);
@@ -373,7 +374,6 @@ function convertOpenAIToKiro(chunk, state) {
     }
   }
 
-  // Handle explicit reasoning_content (type-specific thinking channel)
   if (delta.reasoning_content) {
     frames.push(buildEventStreamFrame("reasoningContentEvent", {
       content: delta.reasoning_content,
@@ -381,7 +381,6 @@ function convertOpenAIToKiro(chunk, state) {
     }));
   }
 
-  // Handle text content — extract thinking blocks, emit rest as assistantResponseEvent
   if (delta.content) {
     const { thinking, text } = extractThinking(delta.content, state);
 
@@ -400,7 +399,6 @@ function convertOpenAIToKiro(chunk, state) {
     }
   }
 
-  // Handle finish_reason
   if (choice?.finish_reason) {
     const finishFrames = emitFinish(state);
     if (finishFrames) {
@@ -412,15 +410,10 @@ function convertOpenAIToKiro(chunk, state) {
   return frames.length === 1 ? frames[0] : frames;
 }
 
-/**
- * Emit termination frames. For tool-call responses, emits stop:true per tool.
- * For text-only responses, emits messageStopEvent.
- */
 function emitFinish(state) {
   const frames = [];
 
   if (state.hasToolCalls) {
-    // Tool-call response: emit stop:true for each tool
     for (const idx of Object.keys(state.toolCallInit).sort()) {
       const tc = state.toolCallInit[idx];
       frames.push(buildEventStreamFrame("toolUseEvent", {
@@ -430,12 +423,10 @@ function emitFinish(state) {
       }));
     }
   } else {
-    // Text-only response: emit messageStopEvent
     frames.push(buildEventStreamFrame("messageStopEvent", {}));
   }
   state.finishSent = true;
 
-  // Emit usage if available
   if (state.usage) {
     frames.push(buildEventStreamFrame("usageEvent", {
       inputTokens: state.usage.prompt_tokens || 0,
@@ -448,31 +439,14 @@ function emitFinish(state) {
 }
 
 // ─── MITM intercept entry point ───────────────────────────────────────────────
-/**
- * Intercept Kiro IDE CodeWhisperer request and convert to EventStream response:
- *   1. Parse CodeWhisperer JSON body (reject binary EventStream formats)
- *   2. Convert CodeWhisperer format to OpenAI messages[] format
- *   3. Forward to 9router /v1/chat/completions (OpenAI SSE)
- *   4. Convert OpenAI SSE response → AWS EventStream binary frames
- *   5. Stream EventStream frames back to Kiro IDE
- * 
- * @param {http.IncomingMessage} req - HTTP request from Kiro IDE
- * @param {http.ServerResponse} res - HTTP response to Kiro IDE  
- * @param {Buffer} bodyBuffer - Request body buffer
- * @param {string} mappedModel - Model name after MITM alias mapping
- */
 async function intercept(req, res, bodyBuffer, mappedModel) {
   try {
-    // Detect and handle binary data (e.g., continuation requests with EventStream frames)
     if (isBinaryEventStream(bodyBuffer)) {
-      // Binary EventStream requests are typically continuation/streaming frames
-      // that don't contain model info - pass them through directly to avoid JSON.parse crash
       throw new Error(`Binary EventStream format detected (${bodyBuffer.length}B) - request should use passthrough instead of intercept`);
     }
-    
+
     const body = JSON.parse(bodyBuffer.toString());
 
-    // 1 + 2: CodeWhisperer → OpenAI messages + tools
     const messages = codeWhispererToMessages(body);
     if (messages.length === 0) {
       throw new Error("codeWhispererToMessages produced 0 messages — check request body");
@@ -484,14 +458,11 @@ async function intercept(req, res, bodyBuffer, mappedModel) {
       model: mappedModel,
       messages,
       stream: true,
-      // Forward tools so Claude uses structured tool_calls instead of XML text fallback
       ...(tools.length > 0 && { tools, tool_choice: "auto" }),
     };
 
-    // 3: Forward to 9router
     const routerRes = await fetchRouter(openaiBody, "/v1/chat/completions", req.headers);
 
-    // 4 + 5: Re-encode response as AWS EventStream binary using standard pipeline
     const state = initKiroState(mappedModel);
 
     await pipeTransformedEventStream(routerRes, res, convertOpenAIToKiro, state);
@@ -500,26 +471,20 @@ async function intercept(req, res, bodyBuffer, mappedModel) {
     if (!res.headersSent) {
       res.writeHead(500, { "Content-Type": "application/json" });
     }
-    res.end(JSON.stringify({ 
-      error: { 
-        message: error.message, 
+    res.end(JSON.stringify({
+      error: {
+        message: error.message,
         type: "mitm_error",
         handler: "kiro"
-      } 
+      }
     }));
   }
 }
 
-// Detect AWS EventStream binary format
 function isBinaryEventStream(buffer) {
   if (!buffer || buffer.length < 12) return false;
-  // AWS EventStream signature: 
-  // - First 4 bytes: total frame length (big-endian)
-  // - Bytes 4-8: headers length (big-endian)
-  // - Typical frame length: 100-10000 bytes
   const totalLen = buffer.readUInt32BE(0);
   const headersLen = buffer.readUInt32BE(4);
-  // Sanity checks: frame length should be reasonable and headers should fit
   return totalLen > 12 && totalLen < 1000000 && headersLen < totalLen - 12;
 }
 
